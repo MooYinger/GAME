@@ -1,0 +1,22 @@
+# Python 缓存（只列 .pyc/.pyo —— 切勿写 *.py[cod]，那会连 .pyd 扩展 DLL 一起忽略，毁掉 exe/）
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.venv/
+venv/
+
+# PyInstaller 打包中间产物（精确路径，勿用通配 build/ dist/ —— 会误伤 exe/_internal/ 内的同名目录）
+FindNiu/app/build/
+FindNiu/app/dist/
+FindNiu/app/*.spec
+
+# 程序运行时自动生成的数据目录（结果图 / 原图缓存 / history.json）
+FindNiu/exe/数据/
+
+# 编辑器与系统
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+desktop.ini
