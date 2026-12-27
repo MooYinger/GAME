@@ -1,0 +1,655 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>熊猫撞虫子 · Panda Crash Bugs</title>
+<style>
+  html, body {
+    margin: 0; height: 100%; overflow: hidden;
+    background: #07160a;
+    display: flex; align-items: center; justify-content: center;
+  }
+  /* 逻辑分辨率 1000x600，按窗口等比缩放 */
+  canvas {
+    width: min(100vw, 166.6667vh);
+    height: auto;
+    display: block;
+    touch-action: none;
+    cursor: default;
+  }
+</style>
+</head>
+<body>
+<canvas id="game" width="2000" height="1200"></canvas>
+<script>
+"use strict";
+
+/* =========================================================================
+   熊猫撞虫子 · 网页版
+   由 source/PandaCrashBugs.py 移植；逻辑（车道/波次/速度档/碰撞/宽限帧）
+   与原版一一对应。熊猫手脚摆动在源码版里是运行时逐像素切图再旋转合成，
+   浏览器从 file:// 加载图片会污染 canvas、无法 getImageData，因此这里
+   直接使用预渲染好的 16 帧雪碧图（见 source/tools/export_web_assets.py）。
+   ========================================================================= */
+
+// ---------- 画布 ----------
+const W = 1000, H = 600;            // 逻辑分辨率
+const SCALE = 2;                    // 后备缓冲倍数（HiDPI 更清晰）
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+
+const FONT = '"Microsoft YaHei", "PingFang SC", "Hiragino Sans GB", "Heiti SC", "SimHei", sans-serif';
+function font(size, bold) { return (bold ? "bold " : "") + size + "px " + FONT; }
+
+// ---------- 配色 ----------
+const GREEN_DARK = "#122e16", GREEN = "#2e7d32", GREEN_LIGHT = "#66bb6a";
+const CREAM = "#f7f3e6", WHITE = "#ffffff", INK = "#1e2820";
+const RED = "#d32f2f", GOLD = "#ffd54f";
+
+// ---------- 资源 ----------
+const ASSETS = "assets/";
+const IMG = {};
+const FILES = {
+  panda_right: "panda_right.png", panda_left: "panda_left.png", panda_fall: "panda_fall.png",
+  bug_red_left: "bug_red_left.png", bug_red_right: "bug_red_right.png",
+  bug_green_left: "bug_green_left.png", bug_green_right: "bug_green_right.png",
+  bug_blue_left: "bug_blue_left.png", bug_blue_right: "bug_blue_right.png",
+  bg: "bg.jpg", menu_bg: "menu_bg.jpg",
+};
+let loaded = 0, totalFiles = Object.keys(FILES).length;
+const ready = new Promise(function (res) {
+  for (const k in FILES) {
+    const im = new Image();
+    im.onload = im.onerror = function () { if (++loaded === totalFiles) res(); };
+    im.src = ASSETS + FILES[k];
+    IMG[k] = im;
+  }
+});
+
+// ---------- 音频（浏览器禁止自动播放，首次交互后再启动背景音乐） ----------
+const SFX_POOL = 3;
+const audio = {};
+function makePool(name, volume, loop) {
+  const pool = [];
+  for (let i = 0; i < (loop ? 1 : SFX_POOL); i++) {
+    const a = new Audio(ASSETS + name);
+    a.volume = volume; a.loop = !!loop;
+    pool.push(a);
+  }
+  return { pool: pool, i: 0 };
+}
+audio.bg = makePool("bg.mp3", 0.2, true);
+audio.kill = makePool("money.mp3", 0.9, false);
+audio.ud = makePool("updown.mp3", 0.9, false);
+audio.lr = makePool("leftright.mp3", 0.9, false);
+
+function playSfx(s) {
+  const a = s.pool[s.i]; s.i = (s.i + 1) % s.pool.length;
+  try { a.currentTime = 0; a.play(); } catch (e) { /* 忽略 */ }
+}
+let musicStarted = false;
+function startMusic() {
+  if (musicStarted) return;
+  musicStarted = true;
+  audio.bg.pool[0].play().catch(function () { musicStarted = false; });
+}
+
+// ---------- 车道（6 条） ----------
+const LANES = [130, 240, 430, 540, 730, 840];
+const LEFT_LANES = [130, 430, 730];     // 朝左的车道
+const isLeftLane = function (x) { return LEFT_LANES.indexOf(x) >= 0; };
+
+const PANDA_W = 150, PANDA_H = 150;
+const BUG_W = 100, BUG_H = 100;
+
+// ---------- 速度档（px/帧 @60fps） ----------
+const SPEED_TABLE = [
+  [0, 1.5], [50, 2.0], [125, 2.5], [200, 3.0], [275, 3.5],
+  [350, 4.0], [425, 5.0], [500, 6.0], [575, 7.0], [650, 8.0],
+];
+function bugSpeed(score) {
+  let spd = SPEED_TABLE[0][1];
+  for (const t of SPEED_TABLE) if (score >= t[0]) spd = t[1];
+  return spd;
+}
+
+// ---------- 波次参数 ----------
+function columnParams(score) {
+  if (score < 50) return [1, 2, 170];
+  if (score < 150) return [2, 2, 150];
+  if (score < 300) return [3, 3, 130];
+  if (score < 500) return [4, 4, 115];
+  return [6, 5, 105];
+}
+function maxOnScreen(score) {
+  if (score < 50) return 4;
+  if (score < 150) return 7;
+  if (score < 300) return 14;
+  if (score < 500) return 22;
+  return 30;
+}
+
+// ---------- 熊猫摆动雪碧图 ----------
+const ANIM_N = 16, SHEET_COLS = 4, FRAME = 300;   // 300x300 = 150x150 的 2 倍
+
+// ---------- 熊猫 ----------
+const GRACE_FRAMES = 15;   // 换道攻击宽限帧数（隐藏机制）
+
+class Panda {
+  constructor() {
+    this.facing = "right";
+    this.animT = 0;
+    this.animRunning = false;
+    this.cx = 540; this.cy = 60;
+    this.strength = 0;
+    this.actFall = false;
+    this.grace = 0;
+    this.speedY = 5; this.speedCrash = 7; this.speedFall = 6;
+  }
+  get laneIndex() { return LANES.indexOf(this.cx); }
+  moveLeft() {
+    const i = this.laneIndex;
+    if (i > 0) { this.cx = LANES[i - 1]; this.facing = isLeftLane(this.cx) ? "left" : "right"; this.grace = GRACE_FRAMES; }
+  }
+  moveRight() {
+    const i = this.laneIndex;
+    if (i >= 0 && i < LANES.length - 1) { this.cx = LANES[i + 1]; this.facing = isLeftLane(this.cx) ? "left" : "right"; this.grace = GRACE_FRAMES; }
+  }
+  moveUp() { if (this.cy > 0) this.cy = Math.max(0, this.cy - this.speedY); }
+  moveDown() { if (this.cy < 600) this.cy = Math.min(600, this.cy + this.speedY); }
+  crashDown() { if (this.cy < 600) this.cy = Math.min(600, this.cy + this.speedCrash); }
+  fall() { if (this.actFall) this.cy += this.speedFall; }
+
+  updateAnim(moving) {
+    if (this.actFall) return;
+    if (moving) this.animRunning = true;
+    if (this.animRunning) {
+      this.animT++;
+      if (!moving && this.animT % ANIM_N === 0) this.animRunning = false;
+    }
+  }
+  get frameIndex() { return this.animT % ANIM_N; }
+  // 碰撞/绘制用的矩形（与 pygame 的 rect 语义一致）
+  get left() { return this.cx - PANDA_W / 2; }
+  get top() { return this.cy - PANDA_H / 2; }
+
+  draw() {
+    const img = this.actFall ? IMG.panda_fall
+      : IMG["panda_" + this.facing];
+    if (this.actFall) {
+      ctx.drawImage(img, this.left, this.top, PANDA_W, PANDA_H);
+      return;
+    }
+    const i = this.frameIndex;
+    const sx = (i % SHEET_COLS) * FRAME;
+    const sy = Math.floor(i / SHEET_COLS) * FRAME;
+    ctx.drawImage(img, sx, sy, FRAME, FRAME, this.left, this.top, PANDA_W, PANDA_H);
+  }
+}
+
+// ---------- 虫子 ----------
+class Bug {
+  constructor(laneX, startY, speed) {
+    this.laneX = laneX;
+    const colors = ["red", "green", "blue"];
+    const color = colors[(Math.random() * 3) | 0];
+    this.img = IMG["bug_" + color + "_" + (isLeftLane(laneX) ? "left" : "right")];
+    this.y = startY;                 // 浮点纵坐标，支持小数速度
+    this.speed = speed;
+    this.strength = 1;
+    this.state = "alive";            // alive / corpse
+    this.swayPhase = Math.random() * Math.PI * 2;
+    this.swaySpeed = 0.10 + Math.random() * 0.06;
+    this.swayAmp = 2.5 + Math.random() * 1.5;
+    this.fallSpeed = 0;
+  }
+  get cy() { return Math.trunc(this.y); }
+  get top() { return this.cy - BUG_H / 2; }
+  get bottom() { return this.cy + BUG_H / 2; }
+
+  move() {
+    if (this.state === "alive") {
+      this.y -= this.speed;
+      this.swayPhase += this.swaySpeed;
+    } else {
+      this.fallSpeed = Math.min(this.fallSpeed + 0.4, 18);
+      this.y += this.fallSpeed;
+      this.swayPhase += this.swaySpeed;
+    }
+  }
+  get drawX() {
+    const amp = this.state === "alive" ? this.swayAmp : this.swayAmp * 0.6;
+    return this.laneX + Math.trunc(amp * Math.sin(this.swayPhase));
+  }
+  kill() { if (this.state === "alive") { this.state = "corpse"; this.fallSpeed = 2.0; } }
+  obsolete() {
+    if (this.state === "corpse") return this.cy > 660;   // 掉出底部
+    return this.cy < -80;                                // 爬出顶部
+  }
+  draw() {
+    ctx.drawImage(this.img, this.drawX - BUG_W / 2, this.cy - BUG_H / 2, BUG_W, BUG_H);
+  }
+}
+
+// ---------- 生成一波虫子（按列） ----------
+function makeWave(score, speed) {
+  const p = columnParams(score);
+  const rowsMax = p[0], laneMax = p[1], spacing = p[2];
+
+  const order = [0, 1, 2, 3, 4, 5];
+  for (let i = order.length - 1; i > 0; i--) {          // 打乱车道
+    const j = (Math.random() * (i + 1)) | 0;
+    const t = order[i]; order[i] = order[j]; order[j] = t;
+  }
+  const nActive = 1 + ((Math.random() * laneMax) | 0);
+  const cols = [];
+  for (let c = 0; c < 6; c++) cols.push(new Array(rowsMax).fill(0));
+  for (let k = 0; k < nActive; k++) {
+    const c = order[k];
+    const h = 1 + ((Math.random() * rowsMax) | 0);
+    for (let r = 0; r < h; r++) cols[c][r] = 1;
+  }
+
+  const bugs = [];
+  for (let c = 0; c < 6; c++)
+    for (let r = 0; r < rowsMax; r++)
+      if (cols[c][r]) bugs.push(new Bug(LANES[c], 700 + r * spacing, speed));
+  return bugs;
+}
+
+// ---------- 存档（网页版用 localStorage 代替 history.txt / records.txt） ----------
+// 某些浏览器在 file:// 下会禁用 localStorage，此时退化为内存存档（当次有效）。
+const store = (function () {
+  try {
+    const probe = "__probe__";
+    localStorage.setItem(probe, "1"); localStorage.removeItem(probe);
+    return localStorage;
+  } catch (e) {
+    const mem = Object.create(null);
+    return {
+      getItem: function (k) { return k in mem ? mem[k] : null; },
+      setItem: function (k, v) { mem[k] = String(v); },
+    };
+  }
+})();
+const KEY_BEST = "pandaCrashBugs.bestScore";
+const KEY_RECORDS = "pandaCrashBugs.records";
+
+function loadRecords() {
+  try {
+    const raw = JSON.parse(store.getItem(KEY_RECORDS) || "[]");
+    return raw.filter(Number.isFinite).map(Math.trunc)
+      .sort(function (a, b) { return b - a; }).slice(0, 10);
+  } catch (e) { return []; }
+}
+function loadBest() {
+  const n = parseInt(store.getItem(KEY_BEST) || "0", 10);
+  return Number.isFinite(n) ? n : 0;
+}
+function afterGame(score) {
+  const recs = loadRecords(); recs.push(Math.trunc(score));
+  recs.sort(function (a, b) { return b - a; });
+  try {
+    store.setItem(KEY_RECORDS, JSON.stringify(recs.slice(0, 10)));
+    if (Math.trunc(score) > bestScore) {
+      bestScore = Math.trunc(score);
+      store.setItem(KEY_BEST, String(bestScore));
+    }
+  } catch (e) { /* 忽略写入失败 */ }
+}
+let bestScore = 0;
+
+// ---------- 菜单背景（竹林图 + 暗化，与源码版一致） ----------
+let MENU_BG = null;
+function buildMenuBg() {
+  const c = document.createElement("canvas");
+  c.width = W; c.height = H;
+  const g = c.getContext("2d");
+  g.drawImage(IMG.menu_bg, 0, 0, W, H);
+  g.fillStyle = "rgba(0,28,0,0.451)";        // 源码版为 alpha 115/255
+  g.fillRect(0, 0, W, H);
+  MENU_BG = c;
+}
+
+// ---------- 通用绘制 ----------
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+function text(str, x, y, size, color, bold) {
+  ctx.font = font(size, bold);
+  ctx.fillStyle = color;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(str, x, y);
+}
+function textLeft(str, x, y, size, color, bold) {
+  ctx.font = font(size, bold);
+  ctx.fillStyle = color;
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  ctx.fillText(str, x, y);
+}
+// HUD 用左上角对齐，与源码版的 blit(x, y) 一致
+function textHud(str, x, y, size, color, bold) {
+  ctx.font = font(size, bold);
+  ctx.fillStyle = color;
+  ctx.textAlign = "left";
+  ctx.textBaseline = "top";
+  ctx.fillText(str, x, y);
+}
+
+class Button {
+  constructor(label, cx, cy, w, h, size) {
+    this.label = label;
+    this.x = cx - w / 2; this.y = cy - h / 2; this.w = w; this.h = h;
+    this.size = size || 30;
+    this.hover = false;
+  }
+  hit(px, py) { return px >= this.x && px <= this.x + this.w && py >= this.y && py <= this.y + this.h; }
+  draw() {
+    const body = this.hover ? GREEN_LIGHT : GREEN;
+    ctx.fillStyle = "#08180a";
+    roundRect(this.x, this.y + 5, this.w, this.h, 14); ctx.fill();
+    ctx.fillStyle = body;
+    roundRect(this.x, this.y, this.w, this.h, 14); ctx.fill();
+    ctx.strokeStyle = GREEN_DARK; ctx.lineWidth = 3;
+    roundRect(this.x, this.y, this.w, this.h, 14); ctx.stroke();
+    text(this.label, this.x + this.w / 2, this.y + this.h / 2 + 1,
+         this.size, this.hover ? INK : WHITE, true);
+  }
+}
+function drawPanel(x, y, w, h) {
+  ctx.fillStyle = "#102814";
+  roundRect(x, y, w, h, 20); ctx.fill();
+  ctx.strokeStyle = GREEN_LIGHT; ctx.lineWidth = 3;
+  roundRect(x, y, w, h, 20); ctx.stroke();
+}
+
+// ---------- 开始界面 logo ----------
+function drawLogo(cx, cy) {
+  ctx.drawImage(IMG.panda_right, 0, 0, FRAME, FRAME, cx - 330 - 60, cy + 6 - 60, 120, 120);
+  ctx.drawImage(IMG.bug_red_left, cx + 300 - 50, cy - 14 - 50, BUG_W, BUG_H);
+  ctx.drawImage(IMG.bug_green_right, cx + 388 - 50, cy + 42 - 50, BUG_W, BUG_H);
+  text("熊猫撞虫子", cx + 4, cy - 8 + 4, 84, "#000000", true);
+  text("熊猫撞虫子", cx, cy - 8, 84, CREAM, true);
+  text("P A N D A   C R A S H   B U G S", cx, cy + 78, 30, GOLD, true);
+}
+
+// ---------- 结束界面 ----------
+function drawGameOverArt(cx, cy) {
+  ctx.drawImage(IMG.panda_fall, cx - 70, cy - 70, 140, 140);
+  ctx.drawImage(IMG.bug_blue_left, cx - 170 - 50, cy + 24 - 50, BUG_W, BUG_H);
+  ctx.drawImage(IMG.bug_red_right, cx + 170 - 50, cy + 24 - 50, BUG_W, BUG_H);
+  text("游戏结束", cx + 3, cy + 122 + 3, 58, "#000000", true);
+  text("游戏结束", cx, cy + 122, 58, RED, true);
+}
+
+// =========================================================================
+//  游戏主循环（固定 60 帧，与源码版一致）
+// =========================================================================
+const keys = Object.create(null);
+let mouseX = -1, mouseY = -1;
+let state = "menu";        // menu / play / gameover / history / rules
+let origin = "menu";       // 从哪个界面进入 history / rules
+let lastScore = 0;
+
+// 浏览器通常不允许脚本关闭非脚本打开的标签页，关不掉时给个提示
+let quitHint = 0;
+function tryQuit() {
+  window.close();
+  quitHint = 240;          // 约 4 秒
+}
+
+function updateButtons(btns) {
+  for (const b of btns) b.hover = b.hit(mouseX, mouseY);
+}
+
+// ---------- 一局 ----------
+let G = null;
+function startGame() {
+  G = {
+    score: 0,
+    panda: new Panda(),
+    bugs: makeWave(0, bugSpeed(0)),
+    spd: bugSpeed(0),
+    over: false,
+  };
+}
+function stepGame() {
+  const p = G.panda;
+
+  if (!p.actFall) {
+    if (keys.up) p.moveUp();
+    if (keys.down) p.moveDown();
+    if (keys.crash) { p.crashDown(); p.strength = 2; } else p.strength = 0;
+    if (p.grace > 0) p.grace--;
+  } else {
+    p.fall();
+  }
+  p.updateAnim(!!(keys.up || keys.down || keys.crash));
+
+  const spd = bugSpeed(G.score);
+  G.spd = spd;
+  for (const b of G.bugs) { b.speed = spd; b.move(); }
+  G.bugs = G.bugs.filter(function (b) { return !b.obsolete(); });
+
+  if (G.bugs.length) {
+    let lowest = -Infinity;
+    for (const b of G.bugs) lowest = Math.max(lowest, b.cy);
+    if (lowest < 560 && G.bugs.length < maxOnScreen(G.score))
+      G.bugs = G.bugs.concat(makeWave(G.score, spd));
+  } else {
+    G.bugs = makeWave(G.score, spd);
+  }
+
+  if (!p.actFall) {
+    for (const b of G.bugs) {
+      if (b.state !== "alive") continue;
+      if (p.cx !== b.laneX) continue;
+      if (p.top < b.bottom && p.cy + PANDA_H / 2 > b.top) {
+        if (p.strength > b.strength) {
+          b.kill(); G.score += 5; playSfx(audio.kill);
+        } else if (p.grace <= 0) {
+          // 换道宽限（隐藏机制）：刚换道的几帧内碰到虫子不立即判死
+          p.actFall = true;
+          break;
+        }
+      }
+    }
+  }
+
+  if (p.cy >= 650) G.over = true;
+}
+
+function drawGame() {
+  ctx.drawImage(IMG.bg, 0, 0, W, H);
+  for (const b of G.bugs) b.draw();
+  G.panda.draw();
+  textHud("SCORE:" + G.score, 820, 20, 30, "#c0392b", true);
+  textHud("SPD:" + G.spd.toFixed(1), 820, 55, 20, "#27ae60", false);
+}
+
+// ---------- 各界面 ----------
+const menuButtons = [
+  new Button("开始游戏", 500, 350, 300, 76, 40),
+  new Button("历史记录", 250, 480, 210, 56, 30),
+  new Button("游戏规则", 500, 480, 210, 56, 30),
+  new Button("退出游戏", 750, 480, 210, 56, 30),
+];
+const overButtons = [
+  new Button("重新开始", 500, 405, 300, 76, 40),
+  new Button("历史记录", 250, 515, 210, 56, 30),
+  new Button("游戏规则", 500, 515, 210, 56, 30),
+  new Button("主菜单", 750, 515, 210, 56, 30),
+];
+const backButton = new Button("返  回", 500, 540, 220, 56, 30);
+
+const RULES = [
+  "目标：控制熊猫向下俯冲，撞碎从底部爬上来的虫子。",
+  "",
+  "左右换道：A / D  或  ← / →  或  数字键 4 / 6（含小键盘）",
+  "上下移动：W / S  或  ↑ / ↓  或  数字键 2 / 8（含小键盘）",
+  "俯冲击杀：按住 F 或 数字键 5（含小键盘）向下猛冲",
+  "计分：撞碎 1 只虫子 +5 分",
+  "失败：未俯冲时碰到虫子会被撞落，游戏结束",
+  "难度：分数越高，虫子越快、竖排越高越密",
+  "退出：Q",
+];
+
+function drawMenu() {
+  ctx.drawImage(MENU_BG, 0, 0);
+  drawLogo(500, 150);
+  updateButtons(menuButtons);
+  for (const b of menuButtons) b.draw();
+  text("点击按钮开始 · 回车快速开始 · Q 退出", 500, 578, 20, CREAM, false);
+  if (quitHint > 0) text("请手动关闭此标签页（Ctrl + W）", 500, 545, 22, GOLD, true);
+}
+function drawGameOver() {
+  ctx.drawImage(MENU_BG, 0, 0);
+  drawGameOverArt(500, 105);
+  text("本局得分   " + lastScore, 500, 290, 32, CREAM, true);
+  text("历史最高   " + bestScore, 500, 330, 32, GOLD, true);
+  updateButtons(overButtons);
+  for (const b of overButtons) b.draw();
+}
+function drawHistory() {
+  ctx.drawImage(MENU_BG, 0, 0);
+  drawPanel(500 - 280, 285 - 210, 560, 420);
+  text("历史记录 TOP 10", 500, 125, 44, CREAM, true);
+  const recs = loadRecords();
+  if (!recs.length) {
+    text("暂无记录，快来开一局吧！", 500, 300, 28, CREAM, false);
+  } else {
+    for (let i = 0; i < recs.length; i++) {
+      const first = i === 0;
+      const s = String(i + 1).padStart(2, " ") + ".  " + recs[i] + " 分" + (first ? "   最高分" : "");
+      text(s, 500, 180 + i * 34, 28, first ? GOLD : CREAM, first);
+    }
+  }
+  backButton.hover = backButton.hit(mouseX, mouseY);
+  backButton.draw();
+}
+function drawRules() {
+  ctx.drawImage(MENU_BG, 0, 0);
+  const px = 500 - 360, py = 285 - 225;
+  drawPanel(px, py, 720, 450);
+  text("游戏规则", 500, 110, 44, CREAM, true);
+  for (let i = 0; i < RULES.length; i++)
+    textLeft(RULES[i], px + 60, 170 + i * 40, 25, CREAM, false);
+  backButton.hover = backButton.hit(mouseX, mouseY);
+  backButton.draw();
+}
+
+// ---------- 输入 ----------
+const KEY_LEFT = ["KeyA", "ArrowLeft", "Digit4", "Numpad4"];
+const KEY_RIGHT = ["KeyD", "ArrowRight", "Digit6", "Numpad6"];
+const KEY_UP = ["KeyW", "KeyL", "ArrowUp", "Digit2", "Numpad2"];
+const KEY_DOWN = ["KeyS", "ArrowDown", "Digit8", "Numpad8"];
+const KEY_CRASH = ["KeyF", "Digit5", "Numpad5"];
+
+window.addEventListener("keydown", function (e) {
+  startMusic();
+  const c = e.code;
+  if (KEY_UP.indexOf(c) >= 0 || KEY_DOWN.indexOf(c) >= 0 || KEY_CRASH.indexOf(c) >= 0
+      || c === "Space" || c.indexOf("Arrow") === 0) e.preventDefault();
+
+  if (state === "play" && G && !G.over) {
+    const p = G.panda;
+    if (KEY_LEFT.indexOf(c) >= 0) { if (!p.actFall) { p.moveLeft(); playSfx(audio.lr); } }
+    else if (KEY_RIGHT.indexOf(c) >= 0) { if (!p.actFall) { p.moveRight(); playSfx(audio.lr); } }
+    if (KEY_UP.indexOf(c) >= 0) keys.up = true;
+    if (KEY_DOWN.indexOf(c) >= 0) keys.down = true;
+    if (KEY_CRASH.indexOf(c) >= 0) keys.crash = true;
+    return;
+  }
+  if (c === "KeyQ") {
+    if (state === "menu") { tryQuit(); }
+    else if (state === "history" || state === "rules") { state = origin; }
+    return;
+  }
+  if (state === "menu") {
+    if (c === "Enter" || c === "Space") state = "play";
+  } else if (state === "gameover") {
+    if (c === "Enter" || c === "Space") { startGame(); state = "play"; }
+  } else if (state === "history" || state === "rules") {
+    if (c === "Escape" || c === "Enter" || c === "Space") state = origin;
+  }
+});
+window.addEventListener("keyup", function (e) {
+  const c = e.code;
+  if (KEY_UP.indexOf(c) >= 0) keys.up = false;
+  if (KEY_DOWN.indexOf(c) >= 0) keys.down = false;
+  if (KEY_CRASH.indexOf(c) >= 0) keys.crash = false;
+});
+window.addEventListener("blur", function () { keys.up = keys.down = keys.crash = false; });
+
+function canvasPos(e) {
+  const r = canvas.getBoundingClientRect();
+  return [(e.clientX - r.left) / r.width * W, (e.clientY - r.top) / r.height * H];
+}
+canvas.addEventListener("mousemove", function (e) {
+  const p = canvasPos(e); mouseX = p[0]; mouseY = p[1];
+});
+canvas.addEventListener("mousedown", function (e) {
+  startMusic();
+  if (e.button !== 0) return;
+  const p = canvasPos(e); mouseX = p[0]; mouseY = p[1];
+
+  if (state === "menu") {
+    if (menuButtons[0].hit(mouseX, mouseY)) { state = "play"; startGame(); }
+    else if (menuButtons[1].hit(mouseX, mouseY)) { origin = "menu"; state = "history"; }
+    else if (menuButtons[2].hit(mouseX, mouseY)) { origin = "menu"; state = "rules"; }
+    else if (menuButtons[3].hit(mouseX, mouseY)) { tryQuit(); }
+  } else if (state === "gameover") {
+    if (overButtons[0].hit(mouseX, mouseY)) { startGame(); state = "play"; }
+    else if (overButtons[1].hit(mouseX, mouseY)) { origin = "gameover"; state = "history"; }
+    else if (overButtons[2].hit(mouseX, mouseY)) { origin = "gameover"; state = "rules"; }
+    else if (overButtons[3].hit(mouseX, mouseY)) { state = "menu"; }
+  } else if (state === "history" || state === "rules") {
+    if (backButton.hit(mouseX, mouseY)) state = origin;
+  }
+});
+
+// ---------- 主循环 ----------
+const STEP = 1000 / 60;
+let acc = 0, last = 0;
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (!last) last = now;
+  acc += Math.min(now - last, 200);
+  last = now;
+
+  while (acc >= STEP) {
+    acc -= STEP;
+    if (quitHint > 0) quitHint--;
+    if (state === "play" && G && !G.over) {
+      stepGame();
+      if (G.over) { lastScore = G.score; afterGame(G.score); state = "gameover"; }
+    }
+  }
+
+  ctx.setTransform(SCALE, 0, 0, SCALE, 0, 0);
+  if (state === "menu") drawMenu();
+  else if (state === "play" && G) drawGame();
+  else if (state === "gameover") drawGameOver();
+  else if (state === "history") drawHistory();
+  else if (state === "rules") drawRules();
+}
+
+// ---------- 启动 ----------
+ready.then(function () {
+  bestScore = loadBest();
+  buildMenuBg();
+  requestAnimationFrame(frame);
+});
+</script>
+</body>
+</html>
